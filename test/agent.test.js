@@ -35,16 +35,17 @@ const SHARED = `{
   }
 }`;
 
-function makeProject({ shared = SHARED, local } = {}) {
+// dir is the project's config folder; the script is told about any folder other than .opencode in RESOURCE_AGENT_DIR.
+function makeProject({ shared = SHARED, local, dir: configDir = ".opencode" } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "agent-test-"));
   const project = path.join(base, "project");
   const fake = path.join(base, "fake");
   const home = path.join(base, "home");
-  for (const dir of [path.join(project, ".opencode"), path.join(base, "back"), path.join(base, "front"), fake, home]) {
+  for (const dir of [path.join(project, configDir), path.join(base, "back"), path.join(base, "front"), fake, home]) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  fs.writeFileSync(path.join(project, ".opencode", "resources.jsonc"), shared);
-  if (local !== undefined) fs.writeFileSync(path.join(project, ".opencode", "resources.local.jsonc"), local);
+  fs.writeFileSync(path.join(project, configDir, "resources.jsonc"), shared);
+  if (local !== undefined) fs.writeFileSync(path.join(project, configDir, "resources.local.jsonc"), local);
 
   const env = (extra) => ({
     PATH: process.env.PATH,
@@ -233,22 +234,89 @@ test("question: acpx flags, permission profile and a cleaned environment", (t) =
   }
   assert.equal(profile.agent.plan.permission.read["*.env"], "deny");
   assert.equal(profile.agent.build.permission.edit["*"], "allow");
-  for (const pattern of ["*AGENTS.md", "*CLAUDE.md", ".opencode/*", "*/.opencode/*", "*opencode.json", ".git/*"]) {
+  for (const pattern of ["*AGENTS.md", "*CLAUDE.md", ".opencode/*", "*/.opencode/*", ".claude/*", "*/.codex/*", ".agents/*", "*opencode.json", ".git/*"]) {
     assert.equal(profile.agent.build.permission.edit[pattern], "deny", pattern);
   }
   assert.ok(!JSON.stringify(profile).includes('"ask"'));
 });
 
-test("old ATLAS_* variables have no effect, but trigger a warning", (t) => {
+// The conversation key the way the script builds it without a chat id: shared-<local date>.
+function sharedKey() {
+  const now = new Date();
+  return `shared-${[now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, "0")).join("-")}`;
+}
+
+test("the conversation key: the chat id, then OpenCode's and Claude Code's session, then the fallback key", (t) => {
   const project = makeProject();
   t.after(() => project.cleanup());
+  const claude = { CLAUDE_CODE_SESSION_ID: "claude-1", CLAUDE_CODE_HOST_SESSION_ID: "host-1", CLAUDE_CODE_CHILD_SESSION: "1", CLAUDE_ENV_FILE: "/tmp/env" };
+  const cases = [
+    [{ RESOURCE_AGENT_CHAT: "a", ...claude, RESOURCE_AGENT_FALLBACK: "f-2026-12-15" }, "a"],
+    [{ ...claude, RESOURCE_AGENT_FALLBACK: "f-2026-12-15" }, "claude-1"],
+    [{ RESOURCE_AGENT_FALLBACK: "f-2026-12-15" }, "f-2026-12-15"],
+    [{}, sharedKey()],
+    [{ ...claude }, "claude-1"], // a follow-up continues the conversation
+  ];
+  for (const [env, key] of cases) {
+    const result = project.run(["backend", "question"], { env });
+    assert.equal(result.code, 0, result.stderr);
+    const fallback = !env.RESOURCE_AGENT_CHAT && !env.CLAUDE_CODE_SESSION_ID;
+    if (fallback) assert.match(result.stderr, new RegExp(`could not determine the chat; the conversation uses the key ${key}\n`));
+    else assert.doesNotMatch(result.stderr, /could not determine the chat/);
+    const prompt = project.calls().at(-1);
+    assert.equal(commandOf(prompt)[2], `resource-agent:backend:${key}`);
+    for (const name of [...Object.keys(claude), "RESOURCE_AGENT_FALLBACK"]) assert.equal(prompt.env[name], undefined, name);
+  }
+  const prompts = project.calls().filter((call) => commandOf(call)[0] === "prompt");
+  assert.deepEqual(prompts.map((call) => commandOf(call)[2].split(":")[2]), ["a", "claude-1", "f-2026-12-15", sharedKey(), "claude-1"]);
+  // the conversation state of each key is separate; the follow-up was not a new conversation
+  for (const key of ["a", "claude-1", "f-2026-12-15", sharedKey()]) {
+    assert.ok(fs.existsSync(path.join(project.project, ".opencode", ".state", `resource-agent_backend_${key}`)), key);
+  }
+  assert.doesNotMatch(project.run(["backend", "again"], { env: claude }).stdout, /new conversation/);
+});
 
-  const result = project.run(["backend", "question"], { env: { ATLAS_CHAT: "old", ATLAS_WAIT: "1" } });
-  assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /ATLAS_CHAT has no effect: the variable was renamed to RESOURCE_AGENT_CHAT/);
-  assert.match(result.stderr, /ATLAS_WAIT has no effect: the variable was renamed to RESOURCE_AGENT_WAIT/);
-  const prompt = project.calls().find((call) => commandOf(call)[0] === "prompt");
-  assert.equal(commandOf(prompt)[2], "resource-agent:backend:shared");
+test("the config folder from RESOURCE_AGENT_DIR: config, state, init and errors", (t) => {
+  const project = makeProject({ dir: ".team", local: `{ "resources": { "backend": { "location": { "path": "../front" } } } }` });
+  t.after(() => project.cleanup());
+  const env = { RESOURCE_AGENT_DIR: ".team", RESOURCE_AGENT_CHAT: "chat1" };
+
+  const listed = project.run(["resources", "--json"], { env });
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout).map((r) => r.name), ["backend", "frontend"]);
+  // the personal file is read from the same folder
+  assert.match(project.run(["profile", "backend"], { env }).stdout, new RegExp(`Folder: ${fs.realpathSync(path.join(project.base, "front"))}\n`));
+  const sub = path.join(project.project, "docs");
+  fs.mkdirSync(sub);
+  const asked = project.run(["backend", "question"], { env, cwd: sub });
+  assert.equal(asked.code, 0, asked.stderr);
+  assert.ok(fs.existsSync(path.join(project.project, ".team", ".state", "resource-agent_backend_chat1")));
+  assert.ok(!fs.existsSync(path.join(project.project, ".opencode")));
+  // the variable does not reach the resource agent
+  assert.equal(project.calls().at(-1).env.RESOURCE_AGENT_DIR, undefined);
+
+  const init = project.run(["init"], { env });
+  assert.equal(init.code, 0, init.stderr);
+  assert.match(init.stdout, /created \.team\/resources\.local\.example\.jsonc/);
+  assert.match(fs.readFileSync(path.join(project.project, ".team", "resources.local.example.jsonc"), "utf8"), /resources\.local\.jsonc/);
+  assert.equal(
+    fs.readFileSync(path.join(project.project, ".gitignore"), "utf8"),
+    "# personal resource settings and resource-agent state\n.team/resources.local.jsonc\n.team/.state/\n",
+  );
+  const status = project.run(["status"], { env });
+  assert.match(status.stdout, /✓ personal file \.team\/resources\.local\.jsonc/);
+
+  // without the variable the script looks for .opencode and names it
+  const without = project.run(["resources"]);
+  assert.equal(without.code, 2);
+  assert.match(without.stderr, /no \.opencode\/resources\.jsonc in .* or any folder above — .* RESOURCE_AGENT_DIR/);
+  const missing = project.run(["resources"], { env: { RESOURCE_AGENT_DIR: ".other" } });
+  assert.match(missing.stderr, /no \.other\/resources\.jsonc in /);
+  for (const value of ["/abs", "..", "../up", "."]) {
+    const bad = project.run(["resources"], { env: { RESOURCE_AGENT_DIR: value } });
+    assert.equal(bad.code, 2, value);
+    assert.match(bad.stderr, /RESOURCE_AGENT_DIR: expected a folder inside the project/, value);
+  }
 });
 
 test("a long conversation history does not break a question", (t) => {
@@ -609,19 +677,21 @@ test("ssh: no shared conversation, no build mode", (t) => {
   const project = makeProject({ shared: SSH_SHARED });
   t.after(() => project.cleanup());
 
-  for (const env of [{}, { RESOURCE_AGENT_SESSION: "shared" }]) {
+  for (const [env, key] of [[{}, sharedKey()], [{ RESOURCE_AGENT_FALLBACK: "f-2026-12-15" }, "f-2026-12-15"]]) {
     const result = project.run(["backend", "question"], { env });
     assert.equal(result.code, 2, result.stderr);
-    assert.match(result.stderr, /needs a chat id of its own .* RESOURCE_AGENT_SESSION=<name>/);
+    assert.match(result.stderr, new RegExp(`needs a chat id of its own, not the fallback key ${key} .* RESOURCE_AGENT_SESSION=<name>`));
   }
   const build = project.run(["backend", "--mode", "build", "edit"], { env: { RESOURCE_AGENT_CHAT: "chat1" } });
   assert.equal(build.code, 2);
   assert.match(build.stderr, /does not support build mode/);
   assert.deepEqual(project.sshCalls(), []);
 
-  // a local resource in the same project keeps the shared conversation
+  // a local resource in the same project takes the fallback key; ssh takes Claude Code's session id
   assert.equal(project.run(["frontend", "question"]).code, 0);
-  assert.equal(commandOf(project.calls().at(-1))[2], "resource-agent:frontend:shared");
+  assert.equal(commandOf(project.calls().at(-1))[2], `resource-agent:frontend:${sharedKey()}`);
+  assert.equal(project.run(["backend", "question"], { env: { CLAUDE_CODE_SESSION_ID: "claude-1" } }).code, 0);
+  assert.equal(project.sshCalls().at(-1).command, "resource-agent/1 ask claude-1");
 });
 
 test("ssh: an unreachable server and a missing ssh", (t) => {
@@ -671,7 +741,7 @@ test("ssh: status asks the server, profile shows the ssh call", (t) => {
   const status = project.run(["status"]);
   assert.equal(status.code, 0, status.stdout + status.stderr);
   assert.match(status.stdout, /✓ backend \(back\) · ssh · agent@agents\.test:2222 · agent server: ok/);
-  assert.match(status.stdout, /Chat: shared — ssh resources need RESOURCE_AGENT_SESSION=<name>/);
+  assert.match(status.stdout, new RegExp(`Chat: ${sharedKey()} \\(fallback key; ssh resources need RESOURCE_AGENT_SESSION=<name>\\)`));
   assert.ok(project.sshCalls().some((call) => call.command === "resource-agent/1 status"));
 
   const down = project.run(["status"], { env: { FAKE_SSH_UNREACHABLE: "1", RESOURCE_AGENT_CHAT: "chat1" } });

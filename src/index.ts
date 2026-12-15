@@ -4,8 +4,8 @@
 // How to conduct such a conversation is described in the resource-agents skill, which the plugin registers itself.
 //
 // This is a plugin rather than a file in .opencode/tools: OpenCode passes a plugin its API client, and through it
-// a question from a subagent is bound to the main chat's conversation. The plugin passes the same chat id to shell
-// commands, so resource-agent run by hand from OpenCode ends up in the same conversation.
+// a question from a subagent is bound to the main chat's conversation. The plugin passes the same chat id and config
+// folder to shell commands, so resource-agent run by hand from OpenCode ends up in the same conversation.
 import { tool } from "@opencode-ai/plugin"
 import { spawn, spawnSync } from "node:child_process"
 import path from "node:path"
@@ -21,8 +21,14 @@ const EXIT_BUSY = 76 // the conversation is busy with a previous question
 
 // The script looks for the resources config from its current folder upwards, so it runs from the folder
 // where OpenCode is open rather than from the git root: in a project without git OpenCode considers "/" the root.
-export const ResourceAgent = async ({ client, directory }) => {
+//
+// Options come from the plugin entry in opencode.json: ["opencode-resource-agent", { "configDir": ".myteam" }].
+// configDir is the project's config folder (.opencode by default); the script gets it as RESOURCE_AGENT_DIR,
+// and RESOURCE_AGENT_DIR already set in the environment takes precedence.
+export const ResourceAgent = async ({ client, directory }, options: Record<string, unknown> = {}) => {
   const parents = new Map() // session id -> parent id, "" for the main chat
+  const configDir = process.env.RESOURCE_AGENT_DIR || (typeof options.configDir === "string" ? options.configDir : "")
+  const dirEnv: Record<string, string> = configDir ? { RESOURCE_AGENT_DIR: configDir } : {}
 
   async function parentOf(id) {
     if (!parents.has(id)) {
@@ -77,7 +83,12 @@ export const ResourceAgent = async ({ client, directory }) => {
   // After editing the config, OpenCode has to be restarted.
   let resources = []
   let loadError = ""
-  const listing = spawnSync("node", [SCRIPT, "resources", "--json"], { cwd: directory, encoding: "utf8", timeout: 15_000 })
+  const listing = spawnSync("node", [SCRIPT, "resources", "--json"], {
+    cwd: directory,
+    env: { ...process.env, ...dirEnv },
+    encoding: "utf8",
+    timeout: 15_000,
+  })
   try {
     if (listing.status !== 0) throw new Error((listing.stderr || listing.error?.message || "").trim())
     resources = JSON.parse(listing.stdout)
@@ -93,7 +104,7 @@ export const ResourceAgent = async ({ client, directory }) => {
           return r.tags?.length ? `${line}\n  Topics: ${r.tags.join(", ")}` : line
         })
         .join("\n")
-    : loadError || "No resources yet: they are described in .opencode/resources.jsonc."
+    : loadError || `No resources yet: they are described in ${configDir || ".opencode"}/resources.jsonc.`
 
   return {
     tool: {
@@ -130,7 +141,7 @@ export const ResourceAgent = async ({ client, directory }) => {
           const action = args.action ?? "ask"
           if (action === "ask" && !args.question?.trim()) throw new Error("action \"ask\" requires question")
           const chat = (await mainChat(context.sessionID)) ?? context.sessionID
-          const env = { ...process.env, RESOURCE_AGENT_CHAT: chat }
+          const env = { ...process.env, ...dirEnv, RESOURCE_AGENT_CHAT: chat }
           const argv =
             action === "ask" ? [args.resource, "--mode", args.mode ?? "plan", "-"] : [args.resource, `--${action}`]
           context.metadata({ title: `${args.resource} · ${action}` })
@@ -157,6 +168,7 @@ export const ResourceAgent = async ({ client, directory }) => {
     "shell.env": async (input, output) => {
       // resource-agent is available in the shell by name, even if OpenCode installed the package into its cache.
       output.env.PATH = `${BIN_DIR}${path.delimiter}${output.env.PATH ?? process.env.PATH ?? ""}`
+      Object.assign(output.env, dirEnv)
       const chat = await mainChat(input?.sessionID)
       if (chat) output.env.RESOURCE_AGENT_CHAT = chat
     },

@@ -15,8 +15,9 @@ The package has three parts:
 - **Skill `resource-agents`** — instructions for the asking agent: how to write a question, when to follow up,
   what to do while an answer is being prepared, and how to sum up. The plugin registers it automatically.
 
-A conversation with a resource is bound to the OpenCode chat that asks. In a new chat the resource agent starts
-from scratch; in a continued chat it remembers what it was asked, even if its process ended long ago.
+A conversation with a resource is bound to the chat that asks — in OpenCode, Claude Code or Codex (see
+"Which conversation"). In a new chat the resource agent starts from scratch; in a continued chat it remembers what
+it was asked, even if its process ended long ago.
 
 ## Installation
 
@@ -54,6 +55,7 @@ To update, change the tag and run `npm install` again, then restart OpenCode. Ve
 
 ## Config
 
+The config lives in the project's config folder, `.opencode/` by default (see "Config folder" for another one).
 `.opencode/resources.jsonc` is the shared file, committed to git. The format is JSONC (JSON with comments):
 
 ```jsonc
@@ -166,7 +168,8 @@ accepts.
   ask <chat>` with the question on stdin. The server keeps the conversations, so `--wait` works from any machine
   with the same chat id.
 - There is no shared conversation: on a shared server, calls without a chat id from different people would land in
-  one conversation. Outside OpenCode set `RESOURCE_AGENT_SESSION=<name>`; without it the call is refused with code 2.
+  one conversation, so the fallback key (see "Which conversation") is refused with code 2. Outside OpenCode,
+  Claude Code and Codex with the hook, set `RESOURCE_AGENT_SESSION=<name>`.
 
 #### First connection to an agent server
 
@@ -195,9 +198,29 @@ as above.
 
 `resource-agent status` checks both: an ssh resource gets ✓ and the server's reply, or ✗ and the line ssh printed.
 
-The config lives in `.opencode/`, but it does not depend on OpenCode as a client: `resource-agent` reads it both
-when run from a terminal and from another agent. The script looks for the nearest folder with
-`.opencode/resources.jsonc`, starting from the current one, so it works from any subfolder of the project.
+### Config folder
+
+The config does not depend on OpenCode as a client: `resource-agent` reads it both when run from a terminal and from
+another agent. The script looks for the nearest folder with `.opencode/resources.jsonc`, starting from the current
+one, so it works from any subfolder of the project.
+
+A project that keeps its configs elsewhere sets the folder, relative to the project root, in `RESOURCE_AGENT_DIR`:
+with `RESOURCE_AGENT_DIR=.myteam` the script looks for `.myteam/resources.jsonc`, keeps the personal file, the
+template and the state (`.state/`) in `.myteam/`, and `init` creates them there and adds `.myteam/…` lines to
+`.gitignore`. Without the variable the folder is `.opencode`.
+
+In OpenCode the plugin can set the folder with the `configDir` option — the plugin entry is then a pair of the
+package and its options:
+
+```json
+{
+  "plugin": [["./node_modules/opencode-resource-agent", { "configDir": ".myteam" }]]
+}
+```
+
+The plugin passes it to the script as `RESOURCE_AGENT_DIR`, also for `resource-agent` run from OpenCode's shell;
+`RESOURCE_AGENT_DIR` already set in the environment takes precedence over the option. Plugin options are a feature
+of OpenCode 1.x plugins (`[name, options]` in `plugin`, the second argument of the plugin function).
 
 ## Asking
 
@@ -217,9 +240,35 @@ npx resource-agent status              # check the environment, resources and qu
 npx resource-agent profile backend     # what the resource agent gets: command, folder, permissions
 ```
 
-From a terminal all calls go to the shared conversation `shared`; `RESOURCE_AGENT_SESSION=<name>` sets
-a different conversation name; `ssh` resources have no shared conversation and need it. Inside OpenCode the plugin
-binds the conversation to the chat, also for `resource-agent` run from the shell.
+### Which conversation
+
+A question goes to the conversation of the chat that asks. The chat id is the first one found:
+
+1. `RESOURCE_AGENT_SESSION` or `RESOURCE_AGENT_CHAT` — set by the OpenCode plugin (also for `resource-agent` run
+   from OpenCode's shell), by a Codex hook (see "Codex") or by whoever calls the script;
+2. `OPENCODE_SESSION_ID` — OpenCode passes it to shell commands; for a subagent the script climbs up to its main chat;
+3. `CLAUDE_CODE_SESSION_ID` — Claude Code passes it to every shell command. Subagents get the id of their main chat,
+   so they continue its conversation; after `/clear` the chat id is new, and so is the conversation.
+
+Without a chat id the conversation key is `RESOURCE_AGENT_FALLBACK`, if the caller set it (for example, the name of
+the task with a date), and otherwise `shared-<YYYY-MM-DD>`: calls from a terminal share one conversation a day.
+The script then warns that it could not determine the chat and names the key. `ssh` resources do not take the
+fallback key. `resource-agent status` shows the key in use.
+
+### Claude Code
+
+Nothing to set up: `CLAUDE_CODE_SESSION_ID` binds the conversation to the chat. Claude Code has no plugin for this
+package, so the agent calls `resource-agent` from its shell (`npx resource-agent <resource> - <<'Q' …`). The
+`resource-agents` skill (`skills/resource-agents/SKILL.md`) describes the `resource_agent` tool of OpenCode, but its
+advice on asking applies as is; copy it to `.claude/skills/` if it is useful, and read "the tool" as the command.
+
+### Codex
+
+Codex does not pass its session id to shell commands, so a `PreToolUse` hook on the shell tool passes it: the hook
+gets the session id in its input and rewrites the command `resource-agent …` into
+`RESOURCE_AGENT_CHAT=<session id> resource-agent …`. A subagent's hooks get the id of its parent session, so it
+continues the main chat's conversation. Without the hook every call uses the fallback key. How to register a hook
+and the exact input and output format are described in the Codex documentation on hooks.
 
 The first question of a conversation (a new one or one started over with `--new`) is preceded by rules for
 the resource agent: it is answering another agent that cannot see the resource, so the answer should make sense
@@ -240,7 +289,9 @@ Exit codes: `0` — answer received; `75` — the agent is still working; `76` �
 a previous question; `2` — invalid invocation or config; `3`, `5`, `130` — acpx codes (timeout, permission denial,
 interruption); `69` — the agent server is full (`ssh`); `255` — ssh could not reach the agent server.
 
-Environment variables: `RESOURCE_AGENT_CHAT`, `RESOURCE_AGENT_SESSION` — whose conversation this is;
+Environment variables: `RESOURCE_AGENT_DIR` — the config folder, relative to the project root (`.opencode` by
+default); `RESOURCE_AGENT_CHAT`, `RESOURCE_AGENT_SESSION` — whose conversation this is, `RESOURCE_AGENT_FALLBACK` —
+the conversation key when there is no chat id (see "Which conversation");
 `RESOURCE_AGENT_WAIT`, `RESOURCE_AGENT_TIMEOUT`, `RESOURCE_AGENT_TTL` — override `options`, in seconds (`local` only);
 `ACPX_BIN`, `OPENCODE_BIN`, `SSH_BIN` — program paths.
 
@@ -253,11 +304,11 @@ cannot weaken it.
 | | `plan` (default) | `build` |
 |---|---|---|
 | Read code | yes, except `.env` (`.env.example` is allowed) | same |
-| Edit files | no | yes, except `opencode.json`, `.opencode/`, `.git/`, `AGENTS.md`, `CLAUDE.md` |
+| Edit files | no | yes, except `opencode.json`, `.opencode/`, `.claude/`, `.codex/`, `.agents/`, `.git/`, `AGENTS.md`, `CLAUDE.md` |
 | Shell, internet, own subagents, files outside the repository | no | no |
 | The resource's MCP servers and own tools | yes | yes |
 
-- Editing the resource's configs is closed in `build` too: otherwise the agent could change its plugin, and on
+- Editing the resource's configs, also those of other agents, is closed in `build` too: otherwise the agent could change its plugin, and on
   the next start that plugin would run without restrictions.
 - **The resource's MCP servers run with your credentials, even in `plan`.** If some of them write (for example,
   create issues in a tracker), or the resource has its own tool that reaches further, close them in
@@ -309,7 +360,7 @@ the exit code), `check` (a line for `status`) and `describe` (lines for `profile
 
 ## State and disk space
 
-- `.opencode/.state/` — `resource-agent` state: questions in progress and permission fingerprints. Not committed
+- `.opencode/.state/` (in the config folder) — `resource-agent` state: questions in progress and permission fingerprints. Not committed
   to git (`resource-agent init` adds it to `.gitignore`).
 - acpx conversation records live in `~/.acpx/sessions`, the resource's OpenCode sessions in OpenCode's storage.
   They are not removed automatically. To free space:

@@ -3,12 +3,13 @@
 //
 // The agent of another repository is OpenCode (or another ACP agent, location.agent) started in that repository's
 // folder through acpx (a command-line client for the ACP protocol). It sees its own AGENTS.md, skills and MCP servers.
-// Where the repositories live and how to reach them is described in the config of the asking project:
-//   .opencode/resources.jsonc        — shared, committed to git;
-//   .opencode/resources.local.jsonc  — personal (paths, model, effort), merged on top of the shared one.
-// The project is the nearest folder with .opencode/resources.jsonc, starting from the current one (see findProjectRoot).
+// Where the repositories live and how to reach them is described in the config of the asking project, in its config
+// folder — .opencode by default, another one in RESOURCE_AGENT_DIR (see configDirName):
+//   <folder>/resources.jsonc        — shared, committed to git;
+//   <folder>/resources.local.jsonc  — personal (paths, model, effort), merged on top of the shared one.
+// The project is the nearest folder with <folder>/resources.jsonc, starting from the current one (see findProjectRoot).
 // The script is not tied to OpenCode as a client: it is called by the resource_agent tool
-// (src/index.ts in this package), by a person from a terminal, or by any other agent.
+// (src/index.ts in this package), by a person from a terminal, or by any other agent (Claude Code, Codex…).
 // Besides questions, a resource agent can be asked to edit its repository (build mode).
 //
 // A question runs in a background process, and the script waits for the answer no longer than options.wait seconds.
@@ -36,17 +37,36 @@ Modes: plan — the agent only reads (default); build — it may edit files in i
 Exit codes: 0 — answer received; 75 — the agent is still working, collect the answer with --wait;
   76 — the conversation is busy with a previous question; 2 — invalid invocation or config; 3, 5, 130 — acpx codes;
   69 — the agent server is full; 255 — ssh could not reach the agent server.
-Environment: RESOURCE_AGENT_CHAT, RESOURCE_AGENT_SESSION — whose conversation this is;
+Environment: RESOURCE_AGENT_DIR — the config folder of the project, relative to its root (.opencode by default);
+  RESOURCE_AGENT_CHAT, RESOURCE_AGENT_SESSION — whose conversation this is; without them the chat id comes from
+  OPENCODE_SESSION_ID or CLAUDE_CODE_SESSION_ID, and if there is none, the conversation key is
+  RESOURCE_AGENT_FALLBACK or shared-<YYYY-MM-DD>;
   RESOURCE_AGENT_WAIT, RESOURCE_AGENT_TIMEOUT, RESOURCE_AGENT_TTL — times, s;
   ACPX_BIN, OPENCODE_BIN, SSH_BIN — program paths.
 `;
+
+// The project's config folder, relative to the project root: RESOURCE_AGENT_DIR (the OpenCode plugin sets it from
+// its configDir option) or .opencode. A tool that keeps its configs in a folder of its own points the script there.
+// The value is checked before anything else runs: a wrong folder would silently find no project or another one.
+function configDirName() {
+  const value = process.env.RESOURCE_AGENT_DIR;
+  if (!value) return ".opencode";
+  const name = path.normalize(value).replace(/[\\/]+$/, "");
+  if (path.isAbsolute(name) || name === "." || name === ".." || name.startsWith(`..${path.sep}`)) {
+    process.stderr.write(`resource-agent: RESOURCE_AGENT_DIR: expected a folder inside the project, relative to its root, like .opencode; got ${JSON.stringify(value)}\n`);
+    process.exit(2);
+  }
+  return name.split(path.sep).join("/");
+}
+
+const CONFIG_DIR_NAME = configDirName();
 
 // The nearest folder with a resources config, starting from start. The script lives in the package, while the config
 // and conversation state live in the asking project: this way the script finds the project both from the plugin
 // and from a terminal opened in any subfolder.
 function findProjectRoot(start) {
   for (let dir = path.resolve(start); ; dir = path.dirname(dir)) {
-    if (fs.existsSync(path.join(dir, ".opencode", "resources.jsonc"))) return dir;
+    if (fs.existsSync(path.join(dir, CONFIG_DIR_NAME, "resources.jsonc"))) return dir;
     if (path.dirname(dir) === dir) return undefined;
   }
 }
@@ -59,7 +79,7 @@ function gitRoot(start) {
 // Without a config the root is the git repository root, and outside git the current folder: init puts
 // the templates there, and paths in error messages are relative to it.
 const ROOT = findProjectRoot(process.cwd()) ?? gitRoot(process.cwd()) ?? process.cwd();
-const CONFIG_DIR = path.join(ROOT, ".opencode");
+const CONFIG_DIR = path.join(ROOT, CONFIG_DIR_NAME);
 const CONFIG_FILE = path.join(CONFIG_DIR, "resources.jsonc");
 const LOCAL_FILE = path.join(CONFIG_DIR, "resources.local.jsonc");
 const EXAMPLE_FILE = path.join(CONFIG_DIR, "resources.local.example.jsonc");
@@ -98,24 +118,38 @@ cannot see this resource and will not look into it. It relies on your answer to 
   and name who to ask if you know.
 - Do not change anything or take actions in external systems unless explicitly asked.`;
 
-// Variables that must not reach the resource agent: they are settings of the asking project and its OpenCode,
-// and would hijack the conversation, disable the resource's plugins or weaken its permissions.
+// Variables that must not reach the resource agent: they are settings of the asking project and its agent
+// (OpenCode, Claude Code), and would hijack the conversation, disable the resource's plugins or weaken its permissions.
+// A Claude Code resource agent (claude-agent-acp) would take the asking chat's session id for its own.
 const CHILD_ENV_DROP = [
+  "RESOURCE_AGENT_DIR",
   "RESOURCE_AGENT_CHAT",
   "RESOURCE_AGENT_SESSION",
+  "RESOURCE_AGENT_FALLBACK",
   "OPENCODE_SESSION_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_HOST_SESSION_ID",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_ENV_FILE",
   "OPENCODE_PURE",
   "OPENCODE_PERMISSION",
   "OPENCODE_DISABLE_PROJECT_CONFIG",
   "OPENCODE_CLIENT",
 ];
 
-// Files the resource agent cannot edit even in build mode: the repository's own configs and instructions.
-// Otherwise the agent could change its plugin, and on the next start that plugin would run without
-// any restrictions. In OpenCode patterns "*" matches any part of a path, including "/".
+// Files the resource agent cannot edit even in build mode: the repository's own configs and instructions, also
+// those of other agents (Claude Code, Codex, shared skills in .agents). Otherwise the agent could change its plugin,
+// and on the next start that plugin would run without any restrictions. In OpenCode patterns "*" matches any part
+// of a path, including "/".
 const PROTECTED_FILES = [
   ".opencode/*",
   "*/.opencode/*",
+  ".claude/*",
+  "*/.claude/*",
+  ".codex/*",
+  "*/.codex/*",
+  ".agents/*",
+  "*/.agents/*",
   ".git/*",
   "*/.git/*",
   "*opencode.json",
@@ -216,7 +250,9 @@ function mergeConfig(shared, personal) {
 
 function loadConfig() {
   const shared = readJsonc(CONFIG_FILE);
-  if (shared === undefined) fail(`no .opencode/resources.jsonc in ${process.cwd()} or any folder above — run from a project with a resources config or create a template: resource-agent init`);
+  if (shared === undefined) {
+    fail(`no ${CONFIG_DIR_NAME}/resources.jsonc in ${process.cwd()} or any folder above — run from a project with a resources config, set its config folder in RESOURCE_AGENT_DIR or create a template: resource-agent init`);
+  }
   const config = mergeConfig(shared, readJsonc(LOCAL_FILE) ?? {});
   const errors = validate(config);
   if (errors.length) fail(`config errors:\n  - ${errors.join("\n  - ")}`);
@@ -454,10 +490,10 @@ const TRANSPORTS = {
     },
     describe(resource) {
       const chat = chatId();
-      const command = `${SSH_PROTOCOL} ask ${chat === "shared" ? "<chat>" : chat}`;
+      const command = `${SSH_PROTOCOL} ask ${chatFound() ? chat : "<chat>"}`;
       return [
         `Server: ${sshAddress(resource.location)}`,
-        `Chat: ${chat === "shared" ? "not set — set RESOURCE_AGENT_SESSION=<name>" : chat}`,
+        `Chat: ${chatFound() ? chat : "not set — set RESOURCE_AGENT_SESSION=<name>"}`,
         "Model, effort and permissions: set by the agent server",
         `ssh call: ${[sshBin(), ...sshArgs(resource.location, command)].map(shellQuote).join(" ")}`,
       ];
@@ -561,11 +597,12 @@ function sshSpawnError(error) {
 }
 
 // On a shared server, calls without a chat id from different people would all land in one conversation,
-// so an ssh resource has no shared conversation "shared".
+// so an ssh resource does not take the fallback key (RESOURCE_AGENT_FALLBACK, shared-<date>): it is the same
+// for everyone who passes it.
 async function sshSend(resource, action, question) {
   const chat = chatId();
-  if (chat === "shared") {
-    fail(`${resource.name}: an ssh resource needs a chat id of its own — run from OpenCode with the plugin or set RESOURCE_AGENT_SESSION=<name> (not "shared")`);
+  if (!chatFound()) {
+    fail(`${resource.name}: an ssh resource needs a chat id of its own, not the fallback key ${chat} — run from OpenCode with the plugin or from Claude Code, or set RESOURCE_AGENT_SESSION=<name>`);
   }
   const child = spawn(sshBin(), sshArgs(resource.location, `${SSH_PROTOCOL} ${action} ${chat}`), {
     env: sshEnv(),
@@ -683,26 +720,39 @@ function agentEnv(target) {
 
 // ---------------------------------------------------------------- conversation
 
-// A conversation with a resource is bound to the OpenCode chat that asks: a new chat means a new conversation,
-// and continuing a chat continues the conversation even if the agent process ended long ago. Outside OpenCode
-// all calls to local resources go to the shared conversation "shared" (ssh resources refuse, see sshSend),
-// and RESOURCE_AGENT_SESSION sets the conversation name explicitly.
+// A conversation with a resource is bound to the chat that asks: a new chat means a new conversation,
+// and continuing a chat continues the conversation even if the agent process ended long ago. The chat id is,
+// in this order:
+//   RESOURCE_AGENT_SESSION or RESOURCE_AGENT_CHAT — set by the OpenCode plugin, a hook of another agent
+//     (Codex) or the caller;
+//   OPENCODE_SESSION_ID — OpenCode 2.x passes it to commands itself;
+//   CLAUDE_CODE_SESSION_ID — Claude Code passes it to every shell command; its subagents get the id of their chat.
+// Without a chat id the conversation key is RESOURCE_AGENT_FALLBACK, chosen by the caller, or shared-<date>:
+// calls without a chat share one conversation a day. ssh resources do not take the fallback key, see sshSend.
 let chat;
 function chatId() {
   chat ??= detectChat();
-  return chat;
+  return chat.key;
 }
+
+// Whether the conversation key is a chat id rather than the fallback key.
+const chatFound = () => (chatId(), !chat.fallback);
 
 function detectChat() {
   const fixed = process.env.RESOURCE_AGENT_SESSION || process.env.RESOURCE_AGENT_CHAT;
-  if (fixed) return clean(fixed);
-  // OpenCode 2.x passes the session id to commands itself; for a subagent, climb up to its chat.
-  const id = process.env.OPENCODE_SESSION_ID;
-  if (id) return clean(topSession(id));
-  if (process.env.OPENCODE) {
-    warn("OpenCode did not pass a chat id (is the opencode-resource-agent plugin enabled?); local resources use the shared conversation");
-  }
-  return "shared";
+  if (fixed) return { key: clean(fixed) };
+  // For an OpenCode subagent, climb up to its chat.
+  if (process.env.OPENCODE_SESSION_ID) return { key: clean(topSession(process.env.OPENCODE_SESSION_ID)) };
+  if (process.env.CLAUDE_CODE_SESSION_ID) return { key: clean(process.env.CLAUDE_CODE_SESSION_ID) };
+  const key = clean(process.env.RESOURCE_AGENT_FALLBACK || `shared-${today()}`);
+  const plugin = process.env.OPENCODE ? " (in OpenCode: is the opencode-resource-agent plugin enabled?)" : "";
+  warn(`could not determine the chat${plugin}; the conversation uses the key ${key}`);
+  return { key, fallback: true };
+}
+
+function today() {
+  const now = new Date();
+  return [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
 }
 
 function topSession(id) {
@@ -922,7 +972,7 @@ function stopOwner(recordId) {
 
 // ---------------------------------------------------------------- question in progress
 
-// Conversation state lives in .opencode/.state/<conversation>/:
+// Conversation state lives in <config folder>/.state/<conversation>/:
 //   profile.sha — fingerprint of the permissions the agent was started with;
 //   rules.pending — left by --new: the conversation was started over without a question, so the next
 //                 question carries ANSWER_RULES even though it does not create the conversation;
@@ -1204,7 +1254,8 @@ function status() {
     }
   }
   const hasSsh = Object.values(config.resources).some((entry) => entry.location.type === "ssh");
-  out(`Chat: ${chatId()}${chatId() === "shared" && hasSsh ? " — ssh resources need RESOURCE_AGENT_SESSION=<name>" : ""}`);
+  const fallback = chatFound() ? "" : ` (fallback key${hasSsh ? "; ssh resources need RESOURCE_AGENT_SESSION=<name>" : ""})`;
+  out(`Chat: ${chatId()}${fallback}`);
   return healthy ? 0 : 1;
 }
 
@@ -1284,7 +1335,7 @@ const SHARED_TEMPLATE = `// Resources are other repositories of the product whos
     //   "tags": ["/orders", "MAX_VALUE"], // terms showing that a question is for this resource
     //   "location": {
     //     "type": "local",                // the agent runs on this machine in a local checkout of the repository
-    //     "path": "../backend"            // relative to the folder that contains .opencode/
+    //     "path": "../backend"            // relative to the folder that contains ${CONFIG_DIR_NAME}/
     //   }
     // }
   }
@@ -1311,7 +1362,7 @@ const LOCAL_TEMPLATE = `// Template for personal resource settings. resource-age
 `;
 
 // The personal file and the conversation state must not get into git.
-const GITIGNORE_LINES = [".opencode/resources.local.jsonc", ".opencode/.state/"];
+const GITIGNORE_LINES = [`${CONFIG_DIR_NAME}/resources.local.jsonc`, `${CONFIG_DIR_NAME}/.state/`];
 
 // Creates what is missing and overwrites nothing: safe to run again in a configured project.
 function init() {
@@ -1453,13 +1504,6 @@ function waitSync(condition, ms) {
   return condition();
 }
 
-// The script used to be called atlas-agent, and its variables started with ATLAS_. Without a warning,
-// ATLAS_WAIT=60, for example, would silently stop working.
-function warnRenamedEnv() {
-  const renamed = Object.keys(process.env).filter((name) => /^ATLAS_(CHAT|SESSION|WAIT|TIMEOUT|TTL)$/.test(name));
-  for (const name of renamed) warn(`${name} has no effect: the variable was renamed to ${name.replace(/^ATLAS_/, "RESOURCE_AGENT_")}`);
-}
-
 // ---------------------------------------------------------------- main
 
 async function main(args) {
@@ -1469,7 +1513,6 @@ async function main(args) {
     return command ? 0 : EXIT.USAGE;
   }
   if (command === "__job") return runJob(rest[0]);
-  warnRenamedEnv();
   if (command === "init") return init();
   if (command === "status") return status();
   const config = loadConfig();
